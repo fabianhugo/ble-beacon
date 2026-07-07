@@ -4,6 +4,7 @@
 #include <Preferences.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "esp_pm.h"
 
 // ── Configuration — adjust per deployment ────────────────────────────────────
 
@@ -228,12 +229,18 @@ static void startBle() {
 
   buildAdvert(pairingMode, false); // configure + start advertising
 
+  // Scan duty cycle: 30 ms RX out of every 100 ms (30%), not continuous.
+  // Peers advertise once per second (ADV_INTERVAL) and TIMEOUT_MS allows 8 missed
+  // adverts before a paired peer is dropped, so occasional misses are harmless —
+  // P(catch at least one advert within TIMEOUT_MS) stays high even at this duty
+  // cycle. Continuous scanning (window == interval) also blocks the radio from
+  // ever going idle, which prevents esp_pm's automatic light sleep from engaging.
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setScanCallbacks(&scanCallbacks, false);
   scan->setActiveScan(false);
   scan->setPhy(NimBLEScan::SCAN_CODED);
-  scan->setInterval(160); // 100 ms
-  scan->setWindow(160);   // 100 ms RX → continuous
+  scan->setInterval(160); // 100 ms period
+  scan->setWindow(48);    // 30 ms RX per period → 30% duty cycle
   scan->setDuplicateFilter(0); // report every packet; must follow setScanCallbacks
   scan->start(0);
 
@@ -292,8 +299,24 @@ void setup() {
   }
   delay(100);
 
-  // 80 MHz is the lowest clock the BLE controller supports; cuts active current.
-  setCpuFrequencyMhz(80);
+  // Dynamic frequency scaling + automatic light sleep: the CPU runs at up to
+  // 80 MHz (the lowest clock the BLE controller supports) while active, drops to
+  // 40 MHz (XTAL rate) when idle, and light-sleeps entirely between FreeRTOS
+  // ticks and scheduled BLE radio events. The BT stack holds its own PM lock
+  // during active TX/RX, so this doesn't corrupt BLE timing. Config struct is
+  // target-specific — no unified typedef across IDF targets.
+#if CONFIG_IDF_TARGET_ESP32S3
+  esp_pm_config_esp32s3_t pmConfig = {
+#elif CONFIG_IDF_TARGET_ESP32C3
+  esp_pm_config_esp32c3_t pmConfig = {
+#endif
+      .max_freq_mhz       = 80,
+      .min_freq_mhz       = 40,
+      .light_sleep_enable = true,
+  };
+  esp_err_t pmErr = esp_pm_configure(&pmConfig);
+  Serial.printf("PM config: max=80 min=40 light_sleep=1  result=%s\n",
+                pmErr == ESP_OK ? "OK" : esp_err_to_name(pmErr));
 
   pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP); // BOOT is active-low
 
@@ -406,8 +429,15 @@ void loop() {
   }
   FastLED.show();
 
-  Serial.printf("nearby=%d  rssi=%d  smooth=%.1f  pairing=%d  paired=%d\n",
-                nearby, rssi, smoothRSSI, pairingMode, pairedCount);
+  // Diagnostic line throttled to ~1 Hz (was every 100 ms loop) — status doesn't
+  // need finer resolution and this cuts USB CDC activity by 10x. Button/pairing
+  // events above still log immediately regardless of this gate.
+  static uint32_t lastStatusPrint = 0;
+  if (now - lastStatusPrint >= 1000) {
+    lastStatusPrint = now;
+    Serial.printf("nearby=%d  rssi=%d  smooth=%.1f  pairing=%d  paired=%d\n",
+                  nearby, rssi, smoothRSSI, pairingMode, pairedCount);
+  }
 
   delay(100);
 }

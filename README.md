@@ -128,10 +128,14 @@ All knobs are at the top of `src/main.cpp`:
 | `BRIGHTNESS` | `60` | Global FastLED brightness (0–255), scales on top of `MAX_BRIGHT`. Biggest single lever for power. |
 | `LED_PIN` / `NUM_LEDS` / `BOOT_BUTTON_PIN` | 48 / 10 / 0 | Wiring; overridden per board from `platformio.ini` build flags. |
 
-Scan duty cycle is **continuous** (window = interval = 100 ms) so the sparse 1 s
-advertisements aren't missed and weak edge-of-range packets are caught; this is the
-main RX-power lever if you need to reduce consumption. The CPU is pinned to 80 MHz
-(`setCpuFrequencyMhz`) — the lowest clock the BLE controller supports — to cut active draw.
+Scan duty cycle is **30 %** (30 ms RX out of every 100 ms) rather than continuous —
+peers advertise once per second and `TIMEOUT_MS` tolerates 8 missed adverts, so
+occasional misses are harmless while RX time drops to 30 % of before. The CPU runs
+under `esp_pm_configure`: up to 80 MHz (the lowest clock the BLE controller
+supports) while active, down to 40 MHz idle, with **automatic light sleep** enabled
+between FreeRTOS ticks and scheduled BLE events. Continuous scanning would prevent
+light sleep from ever engaging, since the radio would never go idle — cutting scan
+duty cycle and enabling light sleep are complementary, not independent, levers.
 
 ---
 
@@ -169,21 +173,27 @@ are smaller:
 
 | Subsystem | Approx. average |
 |---|---|
-| CPU @ 80 MHz + base (USB CDC active) | ~20–35 mA |
+| CPU with `esp_pm` light sleep (80/40 MHz, USB CDC active) | ~5–12 mA |
 | BLE advertising @ 1 s interval, +20 dBm | ~1–3 mA (tiny duty cycle, brief high-power bursts) |
-| BLE continuous Coded-PHY scan (100 % RX) | ~15–25 mA |
+| BLE Coded-PHY scan @ 30 % duty cycle | ~5–10 mA |
 | LED strip (10 px, `BRIGHTNESS=60`, `MAX_BRIGHT=128`) | ~30–70 mA |
 
 Indicative whole-system current (10-pixel strip):
 
 | State | Approx. total @ 5 V |
 |---|---|
-| Radio **on**, idle rainbow | ~70–120 mA |
-| Radio **on**, paired peer near (pulsing, averages dimmer) | ~60–100 mA |
-| Radio **off** (short press): BLE powered down, rainbow only | ~55–100 mA |
+| Radio **on**, idle rainbow | ~40–90 mA |
+| Radio **on**, paired peer near (pulsing, averages dimmer) | ~35–80 mA |
+| Radio **off** (short press): BLE powered down, rainbow only | ~35–80 mA |
 
-To go lower: reduce `MAX_BRIGHT` / `BRIGHTNESS` / `NUM_LEDS` (biggest win), drop the
-scan duty cycle, or sleep the MCU while the radio is off (not implemented).
+These are rough deltas from the previous continuous-scan/fixed-80 MHz build (see git
+history), not bench measurements — light sleep effectiveness depends on how much idle
+time `esp_pm` actually finds between BLE events, which you should verify on real
+hardware with a current meter.
+
+To go lower still: reduce `MAX_BRIGHT` / `BRIGHTNESS` / `NUM_LEDS` (biggest remaining
+lever — the LED strip now dominates), drop the scan duty cycle further (impacts
+detection latency), or sleep the MCU while the radio is off (not implemented).
 
 ---
 
