@@ -331,3 +331,73 @@ return to the ~30 mA seen in the first light-sleep attempt? If pairing
 works now but steady-state detection still breaks, that would (finally)
 implicate light sleep's effect on continuous advertising specifically,
 isolated from the pairing-window bug.
+
+## 2026-07-20 — light sleep root-caused and reverted; back to the original continuous scan
+
+**Dual-board test result:** with the pairing-window bug fixed and light
+sleep re-enabled, captured serial logs from both boards simultaneously
+(powered on, adjacent, both paired to each other from an earlier NVS state
+— `present=0/1` on each). Over ~40 s spanning 4 scan bursts per board (8
+burst-windows total), confirmed the burst/sleep cycle timing itself was
+correct (~10.06-10.08 s between consecutive `Scan burst END` events,
+matching `SCAN_BURST_MS + SCAN_SLEEP_MS` almost exactly — the earlier
+"11.4 s burst" reading was a mis-read of a too-short, truncated capture,
+not a real timing bug). But: **zero `RX id=...` lines on either board,
+ever** — neither board heard anything from the other, despite proximity
+and despite 8 total burst-window opportunities.
+
+**Root cause:** `esp_light_sleep_start()` is a whole-chip power state, not
+a per-task delay — calling it from the loop task halts the entire SoC,
+including whatever internal timer the BLE controller depends on to fire
+its own scheduled advertising event. Only one wakeup source was configured
+(`esp_sleep_enable_timer_wakeup(100000)`, a plain 100 ms RTC timer) —
+nothing coordinates the sleep/wake cycle with the BT stack's independent
+1 Hz advertising schedule the way `CONFIG_PM_ENABLE`'s automatic light
+sleep would. Practical effect: advertising was very likely almost entirely
+suppressed during the ~8.7 s "off" gap, becoming accidentally confined to
+each board's own ~1.3 s scan-burst window (the only time the chip stays
+awake for reasons unrelated to sleep). Since two boards' burst schedules
+run on independent, unsynchronized phases from power-on, whether their
+windows overlap is down to chance — matching "sometimes they find each
+other, sometimes they just don't" exactly. This was the user's own
+hypothesis, going in, and the dual-board capture confirmed it directly
+rather than just circumstantially.
+
+**Decision:** revert the scanning mechanism entirely back to the original
+pre-session design (continuous small-window scan: `setInterval(160)`,
+`setWindow(48)` — 30 ms RX every 100 ms, 30% duty, `scan->start(0)`,
+`onScanEnd()` auto-restarts) and drop manual light sleep. User's framing:
+if power can't reliably be saved, saving it isn't worth breaking core
+functionality for right now. `TIMEOUT_MS` reverted to 8000 (its
+original, duty-cycle-matched value). All burst/sleep state
+(`scanActive`, `nextBurstAt`, `SCAN_BURST_MS`/`SCAN_SLEEP_MS`/
+`SCAN_CYCLE_MS`, `startScanBurst()`/`startContinuousScan()`, `idleWait()`)
+removed from `src/main.cpp`; `loop()` tail is back to a plain `delay(100)`.
+Kept from this session: the per-packet `RX id=...` debug log in
+`onResult()` (harmless, useful for future debugging) and
+`ARDUINO_USB_CDC_ON_BOOT=1` on `beacon_c3` (serial debugging, per explicit
+request — flip to 0 for a clean power measurement). The `esp_pm_configure()`
+call in `setup()` is left in place (harmless no-op, diagnostic, free upside
+if a future core ships with `CONFIG_PM_ENABLE` on).
+
+**Net position:** back to the ~90 mA baseline from the very start of this
+investigation, but with reliable pairing/detection restored. Both boards
+reflashed and verified booting cleanly with no USB port instability (a
+nice side confirmation: the port flakiness seen throughout this session
+while light-sleep firmware was running is gone now that it's removed).
+
+**If power optimization is revisited later**, the two credible paths
+remain, in order of how much they've been de-risked by this session's
+findings:
+1. Fix `CONFIG_PM_ENABLE` via the hybrid `arduino, espidf` framework
+   migration — the only path that gets BT-coordinated automatic light
+   sleep, avoiding exactly the failure mode found here. Bigger lift
+   (build-system migration), but the "correct" answer.
+2. A static `setCpuFrequencyMhz()` reduction — doesn't touch sleep states
+   at all, so shouldn't have this failure mode, but still unverified and
+   would need the same kind of two-board empirical check before trusting
+   it (a lower clock could still affect BLE controller timing margins in
+   ways worth confirming, not just assuming).
+Burst-scan duty cycling on its own (without CPU sleep) was shown to save
+very little (~a few mA) and isn't worth its added complexity or the
+pairing-window fragility it introduced, so it wasn't kept either.
