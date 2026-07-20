@@ -5,6 +5,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "esp_pm.h"
+#include "esp_sleep.h"
 
 // ── Configuration — adjust per deployment ────────────────────────────────────
 
@@ -32,7 +33,30 @@ static constexpr uint8_t FLAG_PAIRING = 0x01;
 static constexpr int8_t RSSI_NEAR = -95;
 
 // How long without a packet before a paired peer is considered gone (ms).
-static constexpr uint32_t TIMEOUT_MS = 8000;
+// Must comfortably exceed SCAN_CYCLE_MS (below) so a couple of missed bursts
+// (collision, brief occlusion) don't flap a paired peer's presence.
+static constexpr uint32_t TIMEOUT_MS = 25000;
+
+// Scan duty cycle: a periodic burst-and-sleep instead of small continuous
+// windows. Peers advertise continuously at ADV_INTERVAL (1 Hz); a burst at
+// least that long (with margin) is enough to guarantee catching one advert
+// per cycle, regardless of the burst's phase — no coordination with peers
+// needed, unlike duty-cycling advertising too, which would need synchronized
+// windows on both sides to ever overlap. This also leaves one long, genuinely
+// idle stretch (SCAN_SLEEP_MS) instead of many ~70 ms gaps, which is what
+// actually lets the loop's idle wait (see idleWait()) put the chip in light
+// sleep for meaningful stretches rather than paying a radio wake-up tax
+// 10x/second.
+static constexpr uint32_t SCAN_BURST_MS = 1300;  // active RX burst (1.3x ADV_INTERVAL)
+static constexpr uint32_t SCAN_SLEEP_MS = 8700;  // fully-off stretch between bursts
+static constexpr uint32_t SCAN_CYCLE_MS = SCAN_BURST_MS + SCAN_SLEEP_MS; // 10 s
+
+// When several paired peers are near at once, their colours are shown one after
+// another. PEER_CYCLE_MS = how long each peer's colour holds; PEER_GAP_MS = a
+// short blank at the end of each slot so adjacent peers read as distinct (only
+// applied when more than one peer is present).
+static constexpr uint32_t PEER_CYCLE_MS = 2000;
+static constexpr uint32_t PEER_GAP_MS   = 250;
 
 // BLE advertising interval in units of 0.625 ms. 1600 = 1000 ms.
 static constexpr uint16_t ADV_INTERVAL = 1600;
@@ -90,15 +114,26 @@ static bool    hueProvisioned = false;
 static volatile bool radioEnabled = true;
 static volatile bool pairingMode  = false;
 
-// Peer proximity — updated by the scan callback ONLY when a *paired* peer is
-// heard. uint32_t/int8_t single-word access is atomic on Xtensa/RISC-V.
-static volatile bool     peerSeen   = false;
-static volatile uint32_t lastSeenMs = 0;
-static volatile int8_t   lastRSSI   = -127;
-// Chosen colour (hue) of the most-recently-heard paired peer — the colour we
-// render when that peer is near. Single-byte access is atomic.
-static volatile uint8_t  peerHue    = 0;
-static float smoothRSSI = -127.0f;
+// Scan burst scheduling (see SCAN_BURST_MS/SCAN_SLEEP_MS above). scanActive is
+// written on both the loop task (starting a burst) and the BLE host task
+// (onScanEnd, when a burst ends) — single-word bool access is atomic, so no
+// lock. nextBurstAt is only written from onScanEnd() and only read from loop().
+static volatile bool     scanActive  = false;
+static volatile uint32_t nextBurstAt = 0;
+
+// Per-peer proximity, indexed 1:1 with pairedIds[]. Written by the scan callback
+// when that paired peer is heard, read by loop() to render. uint32_t/int8_t/
+// uint8_t single-word access is atomic on Xtensa/RISC-V, so no lock is needed
+// for these fields (the id→index mapping is what pairMux protects).
+//   peerSeenAt = millis() of last sighting (0 = never seen this power cycle)
+//   peerRssi   = raw RSSI of that sighting
+//   peerHue    = the peer's own chosen colour, from advert byte [8]
+static volatile uint32_t peerSeenAt[MAX_PAIRS] = {0};
+static volatile int8_t   peerRssi  [MAX_PAIRS];
+static volatile uint8_t  peerHue   [MAX_PAIRS];
+// Per-peer smoothed RSSI (loop task only) — one EMA per peer so each peer's
+// brightness reacts independently while its colour is on screen.
+static float smoothRssi[MAX_PAIRS];
 
 // Paired-peer id set. Read on the BLE task (isPaired), written on the loop task
 // (addPair) — guarded by a spinlock. Persisted to NVS.
@@ -114,15 +149,18 @@ static Preferences prefs;
 
 // ── Paired-set helpers ──────────────────────────────────────────────────────
 
-static bool isPaired(uint32_t id) {
-  bool found = false;
+// Index of `id` in the paired set, or -1 if not paired.
+static int pairIndex(uint32_t id) {
+  int idx = -1;
   portENTER_CRITICAL(&pairMux);
   for (int i = 0; i < pairedCount; i++) {
-    if (pairedIds[i] == id) { found = true; break; }
+    if (pairedIds[i] == id) { idx = i; break; }
   }
   portEXIT_CRITICAL(&pairMux);
-  return found;
+  return idx;
 }
+
+static bool isPaired(uint32_t id) { return pairIndex(id) >= 0; }
 
 // Add to the in-RAM set. Returns false if already present or full. Loop task
 // only; the caller persists with savePairs().
@@ -130,7 +168,13 @@ static bool addPair(uint32_t id) {
   if (isPaired(id)) return false;
   bool ok = false;
   portENTER_CRITICAL(&pairMux);
-  if (pairedCount < MAX_PAIRS) { pairedIds[pairedCount++] = id; ok = true; }
+  if (pairedCount < MAX_PAIRS) {
+    const int idx      = pairedCount;
+    pairedIds[idx]     = id;
+    peerSeenAt[idx]    = 0; // no sighting yet — clear any slot left by a forgotten peer
+    pairedCount++;
+    ok = true;
+  }
   portEXIT_CRITICAL(&pairMux);
   return ok;
 }
@@ -167,11 +211,11 @@ static void saveColor(uint8_t h) {
 static void forgetAllPairs() {
   portENTER_CRITICAL(&pairMux);
   pairedCount = 0;
+  for (int i = 0; i < MAX_PAIRS; i++) peerSeenAt[i] = 0; // drop all proximity state
   portEXIT_CRITICAL(&pairMux);
   prefs.remove("pairs");
   prefs.remove("hue");      // force re-provisioning of the device colour
   hueProvisioned = false;
-  peerSeen = false; // drop any current proximity lock
 }
 
 // ── BLE scan callback ───────────────────────────────────────────────────────
@@ -190,26 +234,42 @@ class BeaconCallbacks : public NimBLEScanCallbacks {
                          | (static_cast<uint32_t>(static_cast<uint8_t>(mfr[7])) << 24);
     if (id == myId) return; // ignore our own echo, just in case
 
+    const int idx = pairIndex(id);
+
+    // Debug: every matching-magic advert we actually hear, paired or not —
+    // lets us tell "peer's packet never arrived this burst" apart from
+    // "arrived but something else dropped it" when detection misses.
+    Serial.printf("RX id=0x%08X rssi=%d paired=%d peerPairing=%d at %lu\n",
+                  id, dev->getRSSI(), idx >= 0, (flags & FLAG_PAIRING) != 0, millis());
+
     // Pairing forms only when BOTH nodes are in pairing mode. Hand the
     // candidate to loop() (which owns NVS writes + feedback); don't touch flash
     // from the BLE task.
-    if (pairingMode && (flags & FLAG_PAIRING) && !isPaired(id)) {
+    if (pairingMode && (flags & FLAG_PAIRING) && idx < 0) {
       xQueueSend(pairQueue, &id, 0);
     }
 
     // Proximity colour reacts to PAIRED peers only. Unpaired ids are ignored.
-    if (isPaired(id)) {
-      peerSeen   = true;
-      lastSeenMs = millis();
-      lastRSSI   = dev->getRSSI();
-      peerHue    = static_cast<uint8_t>(mfr[8]); // the peer's chosen colour
+    // Record this sighting against the peer's own slot so loop() can render
+    // each present peer's colour in turn.
+    if (idx >= 0) {
+      peerSeenAt[idx] = millis();
+      peerRssi[idx]   = dev->getRSSI();
+      peerHue[idx]    = static_cast<uint8_t>(mfr[8]); // the peer's chosen colour
     }
   }
 
-  // NimBLE can stop the scan after radio arbitration; restart it — unless the
-  // user switched the radio off, or we'd fight the disable.
-  void onScanEnd(const NimBLEScanResults&, int) override {
-    if (radioEnabled) NimBLEDevice::getScan()->start(0);
+  // Fires whenever a burst ends — naturally after SCAN_BURST_MS, or if
+  // stop()/deinit() cut it short (radio toggled off). Either way: mark the
+  // burst over and schedule the next one: loop()'s idleWait() sees
+  // !scanActive and starts light-sleeping in SCAN_SLEEP_MS-worth of 100 ms
+  // increments until nextBurstAt, instead of immediately restarting like the
+  // old continuous-scan design did.
+  void onScanEnd(const NimBLEScanResults&, int reason) override {
+    scanActive  = false;
+    nextBurstAt = millis() + SCAN_SLEEP_MS;
+    Serial.printf("Scan burst END at %lu (reason=%d) — next burst due at %lu\n",
+                  millis(), reason, nextBurstAt);
   }
 };
 
@@ -249,7 +309,33 @@ static void buildAdvert(bool pairing, bool restart) {
   adv->start(0);
 }
 
-// Fully bring up BLE: init, configure Coded-PHY advertising + continuous scan.
+// Start one scan burst (SCAN_BURST_MS long); onScanEnd() marks it over and
+// schedules the next one. Called from startBle() (first burst), from loop()
+// (every subsequent burst, once nextBurstAt has passed), and when pairing
+// mode ends (to resume the normal schedule immediately rather than waiting
+// out whatever's left of SCAN_SLEEP_MS).
+static void startScanBurst() {
+  NimBLEDevice::getScan()->start(SCAN_BURST_MS);
+  scanActive = true;
+  Serial.printf("Scan burst START at %lu (%ums)\n", millis(), SCAN_BURST_MS);
+}
+
+// Scan indefinitely (duration 0 = forever), bypassing the burst/sleep
+// schedule entirely. Used only while pairingMode is active: the pairing
+// window is short (PAIRING_WINDOW_MS), rare, and user-initiated, so
+// reliability matters far more than power there — a single missed burst
+// would otherwise mean a whole retry. NimBLEScan::start() stops any
+// in-progress burst first (default restart=true), so this is safe to call
+// mid-burst. scanActive stays true throughout, which also makes idleWait()
+// skip light sleep for the whole pairing window — not just a side effect,
+// exactly the behaviour wanted here too.
+static void startContinuousScan() {
+  NimBLEDevice::getScan()->start(0);
+  scanActive = true;
+  Serial.printf("Continuous scan START at %lu (pairing mode)\n", millis());
+}
+
+// Fully bring up BLE: init, configure Coded-PHY advertising + bursty scan.
 // Safe to call after deinit() — getScan()/getAdvertising() recreate their objects.
 static void startBle() {
   NimBLEDevice::init("beacon");
@@ -262,23 +348,23 @@ static void startBle() {
 
   buildAdvert(pairingMode, false); // configure + start advertising
 
-  // Scan duty cycle: 30 ms RX out of every 100 ms (30%), not continuous.
-  // Peers advertise once per second (ADV_INTERVAL) and TIMEOUT_MS allows 8 missed
-  // adverts before a paired peer is dropped, so occasional misses are harmless —
-  // P(catch at least one advert within TIMEOUT_MS) stays high even at this duty
-  // cycle. Continuous scanning (window == interval) also blocks the radio from
-  // ever going idle, which prevents esp_pm's automatic light sleep from engaging.
+  // Scan burst setup: window == interval → ~100% RX while a burst is running
+  // (the burst itself is what's duty-cycled, via startScanBurst()/onScanEnd(),
+  // not this HCI-level window/interval — see SCAN_BURST_MS/SCAN_SLEEP_MS).
   NimBLEScan* scan = NimBLEDevice::getScan();
   scan->setScanCallbacks(&scanCallbacks, false);
   scan->setActiveScan(false);
   scan->setPhy(NimBLEScan::SCAN_CODED);
-  scan->setInterval(160); // 100 ms period
-  scan->setWindow(48);    // 30 ms RX per period → 30% duty cycle
+  scan->setInterval(48);
+  scan->setWindow(48);
   scan->setDuplicateFilter(0); // report every packet; must follow setScanCallbacks
-  scan->start(0);
+  scanActive  = false;
+  nextBurstAt = 0; // start the first burst immediately
+  startScanBurst();
 
-  Serial.printf("BLE beacon started  id=0x%08X  paired=%d  rssi_near=%d dBm\n",
-                myId, pairedCount, RSSI_NEAR);
+  Serial.printf("BLE beacon started  id=0x%08X  paired=%d  rssi_near=%d dBm  "
+                "scan burst=%ums sleep=%ums\n",
+                myId, pairedCount, RSSI_NEAR, SCAN_BURST_MS, SCAN_SLEEP_MS);
 }
 
 // Turn the radio fully on or off. ON re-initialises the stack; OFF stops
@@ -291,9 +377,36 @@ static void setRadio(bool on) {
     NimBLEDevice::getScan()->stop();
     NimBLEDevice::getAdvertising()->stop(0);
     pairingMode = false; // can't pair with the radio off
-    peerSeen    = false; // let LED state lapse to idle
+    scanActive  = false; // no burst to resume once the radio comes back on
+    for (int i = 0; i < MAX_PAIRS; i++) peerSeenAt[i] = 0; // let LEDs lapse to idle
     NimBLEDevice::deinit(true);
   }
+}
+
+// Replaces a plain delay(100) at the end of loop(). During a scan burst (or
+// pairing mode's continuous scan — see startContinuousScan()), just delay
+// normally: RX is active and shouldn't be disturbed. Otherwise, manual light
+// sleep: esp_pm's automatic light sleep never actually engages on this core
+// (CONFIG_PM_ENABLE is unset in the precompiled libs esp_pm_configure() links
+// against here — confirmed at runtime, see docs/claude-power-optimization.md).
+//
+// First attempt at this (2026-07-20) dropped current a lot but also broke
+// peers finding each other — suspected cause was light sleep disrupting the
+// BLE controller's advertising schedule, but the actual failure may equally
+// have been the pairing-window/burst-cycle mismatch fixed by
+// startContinuousScan() above (that test used fresh, never-paired hardware,
+// so it necessarily exercised pairing too, confounding the two). Re-enabled
+// now that the pairing gap is fixed, to isolate whether light sleep alone is
+// actually the problem. 100 ms increments (matching the loop's cadence)
+// rather than one long block, in case a still-ticking once-per-second
+// advertisement can be meaningfully delayed by sleeping too long at once.
+static void idleWait() {
+  if (scanActive) {
+    delay(100);
+    return;
+  }
+  esp_sleep_enable_timer_wakeup(100000); // 100 ms, in µs
+  esp_light_sleep_start();
 }
 
 // ── Visual feedback ─────────────────────────────────────────────────────────
@@ -364,12 +477,16 @@ void setup() {
   }
   delay(100);
 
-  // Dynamic frequency scaling + automatic light sleep: the CPU runs at up to
-  // 80 MHz (the lowest clock the BLE controller supports) while active, drops to
-  // 40 MHz (XTAL rate) when idle, and light-sleeps entirely between FreeRTOS
-  // ticks and scheduled BLE radio events. The BT stack holds its own PM lock
-  // during active TX/RX, so this doesn't corrupt BLE timing. Config struct is
-  // target-specific — no unified typedef across IDF targets.
+  // Attempt automatic DFS + light sleep. On this toolchain (arduino-esp32
+  // 3.20017 via plain `framework = arduino`, which links precompiled libs
+  // rather than rebuilding from source) CONFIG_PM_ENABLE is unset for every
+  // target, so this reliably returns ESP_ERR_NOT_SUPPORTED and configures
+  // nothing — confirmed via the printf below at runtime, not just inferred.
+  // Kept anyway: harmless if it fails, and free extra savings if a future
+  // core/build ever ships with CONFIG_PM_ENABLE on. The real sleep mechanism
+  // right now is idleWait()'s manual esp_light_sleep_start(), which doesn't
+  // depend on this. Config struct is target-specific — no unified typedef
+  // across IDF targets.
 #if CONFIG_IDF_TARGET_ESP32S3
   esp_pm_config_esp32s3_t pmConfig = {
 #elif CONFIG_IDF_TARGET_ESP32C3
@@ -411,6 +528,13 @@ void setup() {
 void loop() {
   const uint32_t now = millis();
 
+  // Start the next scan burst once its sleep phase has elapsed. Only loop()
+  // starts bursts; onScanEnd() (BLE host task) only ever ends them and sets
+  // nextBurstAt — no race on who calls scan->start().
+  if (radioEnabled && !scanActive && now >= nextBurstAt) {
+    startScanBurst();
+  }
+
   static uint32_t pairingUntil = 0; // millis() deadline for the pairing window
 
   // ── BOOT button ─────────────────────────────────────────────────────────────
@@ -435,6 +559,7 @@ void loop() {
       pairingMode  = true;
       pairingUntil = now + PAIRING_WINDOW_MS;
       buildAdvert(true, true);               // advertise the pairing flag
+      startContinuousScan();                 // reliability over power for this short window
       Serial.println("Pairing mode ON (10 s)");
     } else {
       Serial.println("Long press ignored — radio is off");
@@ -442,7 +567,10 @@ void loop() {
   } else if (pressed && btnDown && !forgetFired && held >= FORGET_HOLD_MS) {
     forgetFired = true;                      // ≥10 s → forget all pairings
     pairingMode = false;                     // cancel the pairing window we passed through
-    if (radioEnabled) buildAdvert(false, true);
+    if (radioEnabled) {
+      buildAdvert(false, true);
+      startScanBurst();                      // back to the normal burst/sleep schedule
+    }
     forgetAllPairs();
     Serial.println("All pairings FORGOTTEN (10 s hold)");
     flashFeedback(CRGB::Red, 5);
@@ -473,36 +601,62 @@ void loop() {
   // Expire the pairing window and drop the pairing flag from the advert.
   if (pairingMode && now >= pairingUntil) {
     pairingMode = false;
-    if (radioEnabled) buildAdvert(false, true);
+    if (radioEnabled) {
+      buildAdvert(false, true);
+      startScanBurst(); // back to the normal burst/sleep schedule
+    }
     Serial.println("Pairing mode OFF");
   }
 
   // ── Proximity → colour (paired peers only) ──────────────────────────────────
-  const bool   nearby = peerSeen && (now - lastSeenMs) < TIMEOUT_MS;
-  const int8_t rssi   = lastRSSI;
-  if (nearby) {
-    smoothRSSI = ALPHA * rssi + (1.0f - ALPHA) * smoothRSSI;
-  } else {
-    smoothRSSI = -127.0f;
+  // Collect the paired peers heard within TIMEOUT_MS and advance their per-peer
+  // RSSI EMAs; peers gone silent decay back to the floor. pairedCount/pairedIds
+  // are written only on this (loop) task, so reading them here is lock-free.
+  int present[MAX_PAIRS];
+  int nPresent = 0;
+  for (int i = 0; i < pairedCount; i++) {
+    if (peerSeenAt[i] != 0 && (now - peerSeenAt[i]) < TIMEOUT_MS) {
+      smoothRssi[i] = ALPHA * peerRssi[i] + (1.0f - ALPHA) * smoothRssi[i];
+      present[nPresent++] = i;
+    } else {
+      smoothRssi[i] = -127.0f;
+    }
   }
 
-  static uint8_t hue = 0;
+  static uint8_t  hue         = 0; // idle rainbow phase
+  static uint32_t cycleIdx    = 0; // which present peer's colour is showing
+  static uint32_t slotSince   = 0; // millis() the current slot began
+  static int      prevPresent = 0;
+  if (prevPresent == 0 && nPresent > 0) { cycleIdx = 0; slotSince = now; } // clean start
+  prevPresent = nPresent;
+
+  int shownPeer = -1; // for diagnostics
   if (pairingMode) {
-    renderPairingScan(); // white sweeping dot / pulse — "searching"
-  } else if (!nearby) {
+    renderPairingScan(); // yellow pulse — "searching"
+  } else if (nPresent == 0) {
     hue += 1; // slow idle rainbow
     fill_rainbow(leds, NUM_LEDS, hue, 255 / NUM_LEDS);
     for (int i = 0; i < NUM_LEDS; i++) leds[i].nscale8(MAX_BRIGHT); // cap peak
-  } else if (smoothRSSI >= RSSI_NEAR) {
-    // Near: breathe the paired peer's own colour at high brightness.
-    uint8_t pulse = beatsin8(40, 40, MAX_BRIGHT); // ~1.5 s breathe
-    fill_solid(leds, NUM_LEDS, CHSV(peerHue, 255, pulse));
   } else {
-    // Farther out: same peer colour, brightness scaled by proximity so the
-    // strip fades up as the peer approaches (floor keeps it faintly visible).
-    float t = constrain((smoothRSSI + 127.0f) / (RSSI_NEAR + 127.0f), 0.0f, 1.0f);
-    uint8_t val = 30 + static_cast<uint8_t>((MAX_BRIGHT - 30) * t);
-    fill_solid(leds, NUM_LEDS, CHSV(peerHue, 255, val));
+    // Show each present peer's own colour in turn, PEER_CYCLE_MS per peer.
+    if (now - slotSince >= PEER_CYCLE_MS) { cycleIdx++; slotSince = now; }
+    const int      i      = present[cycleIdx % nPresent];
+    const uint32_t inSlot = now - slotSince;
+    shownPeer = i;
+
+    if (nPresent > 1 && inSlot >= PEER_CYCLE_MS - PEER_GAP_MS) {
+      fill_solid(leds, NUM_LEDS, CRGB::Black); // brief gap so peers read as distinct
+    } else if (smoothRssi[i] >= RSSI_NEAR) {
+      // Near: breathe this peer's own colour at high brightness.
+      uint8_t pulse = beatsin8(40, 40, MAX_BRIGHT); // ~1.5 s breathe
+      fill_solid(leds, NUM_LEDS, CHSV(peerHue[i], 255, pulse));
+    } else {
+      // Farther out: same peer colour, brightness scaled by proximity so the
+      // strip fades up as the peer approaches (floor keeps it faintly visible).
+      float t = constrain((smoothRssi[i] + 127.0f) / (RSSI_NEAR + 127.0f), 0.0f, 1.0f);
+      uint8_t val = 30 + static_cast<uint8_t>((MAX_BRIGHT - 30) * t);
+      fill_solid(leds, NUM_LEDS, CHSV(peerHue[i], 255, val));
+    }
   }
   FastLED.show();
 
@@ -512,9 +666,15 @@ void loop() {
   static uint32_t lastStatusPrint = 0;
   if (now - lastStatusPrint >= 1000) {
     lastStatusPrint = now;
-    Serial.printf("nearby=%d  rssi=%d  smooth=%.1f  pairing=%d  paired=%d\n",
-                  nearby, rssi, smoothRSSI, pairingMode, pairedCount);
+    if (shownPeer >= 0) {
+      Serial.printf("present=%d/%d  pairing=%d  showing 0x%08X hue=%u smooth=%.1f\n",
+                    nPresent, pairedCount, pairingMode,
+                    pairedIds[shownPeer], peerHue[shownPeer], smoothRssi[shownPeer]);
+    } else {
+      Serial.printf("present=%d/%d  pairing=%d  (idle)\n",
+                    nPresent, pairedCount, pairingMode);
+    }
   }
 
-  delay(100);
+  idleWait();
 }
