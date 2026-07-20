@@ -18,7 +18,11 @@ static constexpr uint8_t PROTO_MAGIC = 0xBE;
 //   [2]=PROTO_MAGIC
 //   [3]=flags           bit0 (FLAG_PAIRING) = sender is currently in pairing mode
 //   [4..7]=node id       little-endian, derived from the chip MAC
-static constexpr size_t  MFR_LEN      = 8;
+//   [8]=colour hue       this device's chosen colour (0–255), shown by paired
+//                        peers when near. Set via the boot/reset colour picker.
+// NOTE: this is 1 byte longer than the pre-colour (8-byte) protocol; peers
+// running that older firmware are rejected on RX and must be reflashed.
+static constexpr size_t  MFR_LEN      = 9;
 static constexpr uint8_t FLAG_PAIRING = 0x01;
 
 // RSSI threshold above which a paired peer is considered "close" (full magenta).
@@ -74,6 +78,13 @@ CRGB leds[NUM_LEDS];
 // This node's unique id, derived from the chip MAC in setup().
 static uint32_t myId = 0;
 
+// This node's chosen colour, as a hue (0–255). Broadcast in the advert and
+// shown by paired peers when we're near. Chosen via runColorPicker() on first
+// boot / full reset; persisted to NVS. hueProvisioned tracks whether a colour
+// has ever been picked (i.e. whether the NVS key exists).
+static uint8_t myHue         = 0;
+static bool    hueProvisioned = false;
+
 // Radio on/off (short press) and pairing window (long press). Both are read on
 // the BLE task and written on the loop task, so volatile.
 static volatile bool radioEnabled = true;
@@ -84,6 +95,9 @@ static volatile bool pairingMode  = false;
 static volatile bool     peerSeen   = false;
 static volatile uint32_t lastSeenMs = 0;
 static volatile int8_t   lastRSSI   = -127;
+// Chosen colour (hue) of the most-recently-heard paired peer — the colour we
+// render when that peer is near. Single-byte access is atomic.
+static volatile uint8_t  peerHue    = 0;
 static float smoothRSSI = -127.0f;
 
 // Paired-peer id set. Read on the BLE task (isPaired), written on the loop task
@@ -134,12 +148,29 @@ static void savePairs() {
   prefs.putBytes("pairs", pairedIds, pairedCount * sizeof(uint32_t));
 }
 
+// Device colour (hue) persistence. Loaded once in setup(); the presence of the
+// key doubles as the "has this device been provisioned?" flag.
+static void loadColor() {
+  if (prefs.isKey("hue")) {
+    myHue          = prefs.getUChar("hue", 0);
+    hueProvisioned = true;
+  }
+}
+
+static void saveColor(uint8_t h) {
+  myHue          = h;
+  hueProvisioned = true;
+  prefs.putUChar("hue", h);
+}
+
 // Wipe all pairings from RAM and NVS. Loop task only.
 static void forgetAllPairs() {
   portENTER_CRITICAL(&pairMux);
   pairedCount = 0;
   portEXIT_CRITICAL(&pairMux);
   prefs.remove("pairs");
+  prefs.remove("hue");      // force re-provisioning of the device colour
+  hueProvisioned = false;
   peerSeen = false; // drop any current proximity lock
 }
 
@@ -171,6 +202,7 @@ class BeaconCallbacks : public NimBLEScanCallbacks {
       peerSeen   = true;
       lastSeenMs = millis();
       lastRSSI   = dev->getRSSI();
+      peerHue    = static_cast<uint8_t>(mfr[8]); // the peer's chosen colour
     }
   }
 
@@ -209,6 +241,7 @@ static void buildAdvert(bool pairing, bool restart) {
       static_cast<uint8_t>((myId >> 8) & 0xFF),
       static_cast<uint8_t>((myId >> 16) & 0xFF),
       static_cast<uint8_t>((myId >> 24) & 0xFF),
+      myHue, // [8] this device's chosen colour
   };
   adData.setManufacturerData(mfr, sizeof(mfr));
 
@@ -288,6 +321,38 @@ static void renderPairingScan() {
   fill_solid(leds, NUM_LEDS, CRGB(b, b, 0)); // equal red+green = yellow
 }
 
+// ── Device colour picker ──────────────────────────────────────────────────────
+
+// Blocking colour picker, run on first boot and after a full reset. All LEDs
+// cycle through the rainbow together; a short BOOT press captures the colour
+// currently on screen and saves it as this device's colour. BLE runs on its
+// own task, so advertising/scanning continue while this blocks loop()/setup().
+static void runColorPicker() {
+  Serial.println("── Colour picker: cycling rainbow — short-press BOOT to save device colour ──");
+
+  // We may be entered with BOOT still held (the 10 s full-reset path). Wait for
+  // release so the tail of that hold isn't mistaken for the selection press.
+  while (digitalRead(BOOT_BUTTON_PIN) == LOW) delay(10);
+  delay(50); // settle/debounce
+
+  uint8_t hue = 0;
+  for (;;) {
+    fill_solid(leds, NUM_LEDS, CHSV(hue, 255, MAX_BRIGHT));
+    FastLED.show();
+
+    if (digitalRead(BOOT_BUTTON_PIN) == LOW) {     // selection press
+      saveColor(hue);                              // capture the on-screen colour
+      Serial.printf("Device colour saved: hue=%u\n", hue);
+      while (digitalRead(BOOT_BUTTON_PIN) == LOW) delay(10); // wait for release
+      flashFeedback(CHSV(hue, 255, 255), 2);       // confirm in the chosen colour
+      return;
+    }
+
+    hue += 1;    // ~7.7 s for a full rainbow at delay(30)
+    delay(30);
+  }
+}
+
 // ── Setup ─────────────────────────────────────────────────────────────────────
 
 void setup() {
@@ -328,9 +393,15 @@ void setup() {
   // Unique id from the factory MAC (low 32 bits) — no storage needed for it.
   myId = static_cast<uint32_t>(ESP.getEfuseMac() & 0xFFFFFFFFULL);
   loadPairs();
+  loadColor();
   pairQueue = xQueueCreate(8, sizeof(uint32_t));
 
-  Serial.printf("Node id=0x%08X  loaded %d pairing(s)\n", myId, pairedCount);
+  Serial.printf("Node id=0x%08X  loaded %d pairing(s)  hue=%u provisioned=%d\n",
+                myId, pairedCount, myHue, hueProvisioned);
+
+  // First boot (no colour ever picked): provision the device colour before the
+  // radio starts so the very first advert already carries it.
+  if (!hueProvisioned) runColorPicker();
 
   startBle();
 }
@@ -375,6 +446,8 @@ void loop() {
     forgetAllPairs();
     Serial.println("All pairings FORGOTTEN (10 s hold)");
     flashFeedback(CRGB::Red, 5);
+    runColorPicker();                        // re-provision the device colour
+    if (radioEnabled) buildAdvert(false, true); // broadcast the new hue
   } else if (!pressed && btnDown) {          // released
     btnDown = false;
     if (!longFired && !forgetFired) {        // SHORT PRESS → toggle radio
@@ -421,11 +494,15 @@ void loop() {
     fill_rainbow(leds, NUM_LEDS, hue, 255 / NUM_LEDS);
     for (int i = 0; i < NUM_LEDS; i++) leds[i].nscale8(MAX_BRIGHT); // cap peak
   } else if (smoothRSSI >= RSSI_NEAR) {
+    // Near: breathe the paired peer's own colour at high brightness.
     uint8_t pulse = beatsin8(40, 40, MAX_BRIGHT); // ~1.5 s breathe
-    fill_solid(leds, NUM_LEDS, CRGB(pulse, 0, pulse));
+    fill_solid(leds, NUM_LEDS, CHSV(peerHue, 255, pulse));
   } else {
+    // Farther out: same peer colour, brightness scaled by proximity so the
+    // strip fades up as the peer approaches (floor keeps it faintly visible).
     float t = constrain((smoothRSSI + 127.0f) / (RSSI_NEAR + 127.0f), 0.0f, 1.0f);
-    fill_solid(leds, NUM_LEDS, CRGB(static_cast<uint8_t>(MAX_BRIGHT * t), 0, MAX_BRIGHT));
+    uint8_t val = 30 + static_cast<uint8_t>((MAX_BRIGHT - 30) * t);
+    fill_solid(leds, NUM_LEDS, CHSV(peerHue, 255, val));
   }
   FastLED.show();
 
